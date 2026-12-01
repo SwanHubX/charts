@@ -1,4 +1,7 @@
-{{- if .Values.service.server.migration.enabled }}
+{{- /* Tolerate releases installed before service.server.migration existed, e.g. an
+       upgrade that reuses the previous release's values. */}}
+{{- $migration := .Values.service.server.migration | default dict }}
+{{- if or (not (hasKey $migration "enabled")) $migration.enabled }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -22,7 +25,7 @@ spec:
   backoffLimit: 0
   # Bound the retained failure evidence for operators who never clean up.
   ttlSecondsAfterFinished: 604800
-  activeDeadlineSeconds: {{ .Values.service.server.migration.activeDeadlineSeconds }}
+  activeDeadlineSeconds: {{ default 14400 $migration.activeDeadlineSeconds }}
   template:
     metadata:
       labels:
