@@ -173,6 +173,35 @@ spec:
                 return "$status"
               }
 
+              echo "=== pre-check migration lock (72707369) ==="
+              # Non-blocking check before calling `prisma migrate deploy`:
+              # Prisma acquires advisory lock 72707369 with a blocking wait, which can
+              # form a VirtualXID deadlock against another Job running CREATE INDEX
+              # CONCURRENTLY within PostgreSQL's 1s deadlock_timeout.
+              node <<'NODE'
+              const { PrismaClient } = require('@prisma/client')
+              const url = new URL(process.env.DATABASE_URL)
+              url.searchParams.set('connection_limit', '1')
+              const prisma = new PrismaClient({ datasourceUrl: url.toString() })
+              async function main() {
+                const [row] = await prisma.$queryRawUnsafe(
+                  'SELECT pg_try_advisory_lock(72707369::bigint) AS ok'
+                )
+                if (!row || row.ok !== true) {
+                  console.error('Another migration is already running (advisory lock 72707369 is held); aborting without waiting')
+                  process.exitCode = 3
+                  return
+                }
+                await prisma.$queryRawUnsafe(
+                  'SELECT pg_advisory_unlock(72707369::bigint)'
+                )
+              }
+              main().catch((error) => {
+                console.error('Could not check migration lock: ' + error.message)
+                process.exitCode = 1
+              }).finally(() => prisma.$disconnect())
+              NODE
+
               echo "=== schema migration (prisma migrate deploy) ==="
               run_step npx --no-install prisma migrate deploy
               echo "=== migration status (after schema migration) ==="

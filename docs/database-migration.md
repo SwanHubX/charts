@@ -65,6 +65,7 @@ application containers free of migration work, and gates Pod readiness on the sc
 ```text
 wait-for-postgres (init container, port probe)
   └── migrate
+       ├── non-blocking pre-check on Prisma advisory lock 72707369 (pg_try_advisory_lock)
        ├── tag DATABASE_URL with per-Pod application_name (for SIGTERM cleanup)
        ├── prisma migrate deploy       (verbatim SQL execution + Prisma advisory lock 72707369)
        ├── prisma migrate status       (verification)
@@ -80,13 +81,15 @@ configuration. `VERSION` is set from the chart's `appVersion` for `migrate.js`.
 Data migrations run **once per release**, not on every Pod start as before. They must
 be idempotent.
 
-Prisma's built-in PostgreSQL advisory lock (`72707369`) serializes schema migrations:
-if a second Job starts while one is still running — the usual cause is a retry after
-Helm's five-minute default timeout, which leaves the first Job alive — the second Job
-fails after 10 seconds (`P1002`) before executing any DDL. Prisma's PostgreSQL engine
-splits migration files into individual statements executed via simple queries, so
-non-transactional statements such as `CREATE INDEX CONCURRENTLY` and
-`DROP INDEX CONCURRENTLY` work natively in `prisma migrate deploy`.
+Prisma's built-in PostgreSQL advisory lock (`72707369`) serializes schema migrations.
+Before invoking `prisma migrate deploy`, the Job runs a non-blocking
+`pg_try_advisory_lock(72707369)` check and aborts immediately if another Job already
+holds the lock — avoiding a blocking `pg_advisory_lock` wait that could otherwise form
+a VirtualXID deadlock against an active `CREATE INDEX CONCURRENTLY` within
+PostgreSQL's 1-second `deadlock_timeout`. Prisma's PostgreSQL engine splits migration
+files into individual statements executed via simple queries, so non-transactional
+statements such as `CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY` work
+natively in `prisma migrate deploy`.
 
 Every migration command runs in its own process group with a per-Pod `application_name`
 (`swanlab-migration-<pod-uid>`). If the Job receives `SIGTERM` or `SIGINT` (for
@@ -278,7 +281,7 @@ kubectl -n self-hosted get pods -l app.kubernetes.io/service=server
 | Job failed on `statement_timeout` | The PostgreSQL server, role, or proxy enforces a statement timeout. Connect directly, set `statement_timeout=0` in `primaryUrl`'s `options=`, or override it inside the migration SQL. |
 | Job failed with `P3009` (failed migrations found) | Verify the migration left no partial structure (or `INVALID` index), then run `prisma migrate resolve --rolled-back <name>` (8.3) and retry. |
 | Interrupted index build left an `INVALID` index | Inspect it, `DROP INDEX CONCURRENTLY <index>`, resolve the failed record (`--rolled-back`), then retry. The chart never drops indexes. |
-| Job failed with `P1002` (timed out acquiring advisory lock `72707369`) | Another migration Job is still running, usually the previous attempt after a Helm timeout. Wait for it to finish, then retry; do not delete it. |
+| Job failed with `Another migration is already running` / `P1002` (advisory lock `72707369`) | Another migration Job is still running, usually the previous attempt after a Helm timeout. Wait for it to finish, then retry; do not delete it. |
 | Job stopped on `SIGTERM` / `activeDeadlineSeconds` | The Job terminated its PostgreSQL backends before exiting. Check `pg_stat_activity` if cleanup logged incomplete, clean up any `INVALID` index and `P3009` record, then raise `activeDeadlineSeconds` / `--timeout` before retrying. |
 | New Pods stuck in `Init`, old Pods serving | The schema is not current. Inspect `wait-for-schema` and migration Job logs; the gate releases as soon as `migrate status` succeeds. |
 
