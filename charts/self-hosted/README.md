@@ -28,6 +28,11 @@ helm upgrade swanlab-self-hosted swanlab/self-hosted \
   -n self-hosted -f values.yaml --timeout 5h
 ```
 
+The Job deadline counts waiting for PostgreSQL and every SQL file together, and it
+is bounded by the Helm timeout as well: raise both for a database with huge tables.
+A Helm rollback reverts workloads, not the schema, so do not use `--atomic` for an
+upgrade that contains DDL -- the previous image must run against the new schema.
+
 Only two migration settings are exposed:
 
 ```yaml
@@ -75,6 +80,25 @@ before updating business services; disabling the hook does not restore startup-t
 migrations. GitOps controllers must preserve the hook ordering or orchestrate the
 migration Job separately.
 
+### Before upgrading
+
+1. Take a PostgreSQL snapshot or logical backup. An interrupted index build is
+   recoverable, an interrupted `ALTER TABLE` is not always.
+2. Point `primaryUrl` at the primary directly, not at a transaction pooler. Poolers
+   rewrite or drop `options=`, which is what carries `statement_timeout=0` for
+   concurrent index builds.
+3. Leave free disk space of roughly the largest index being built, so
+   `CREATE INDEX CONCURRENTLY` does not run out of space and leave an invalid index.
+4. Close long-running transactions. `CREATE INDEX CONCURRENTLY` waits for every
+   transaction that can still see the table, and a forgotten `idle in transaction`
+   session stalls the build for as long as it lives:
+
+   ```sql
+   SELECT pid, state, now() - xact_start AS age, left(query, 80)
+   FROM pg_stat_activity
+   WHERE xact_start IS NOT NULL AND now() - xact_start > interval '5 min';
+   ```
+
 ### Failure handling
 
 Failed Jobs are retained (7 days, then removed by TTL); successful Jobs are deleted.
@@ -105,9 +129,8 @@ The fixed `backoffLimit: 0` prevents automatic DDL retries. Before retrying a re
   SQL execution and migration bookkeeping are separate operations, not an atomic pair.
 
 Do not run concurrent migration/release processes. Long-running migrations require
-an uninterrupted release runner, a direct connection to the primary PostgreSQL
-instance (not a transaction pooler), sufficient disk space, and compatible timeout
-settings. The Job inherits the server's image pull Secrets, security context,
-node selector, and tolerations. It has no separate priority or resource settings.
+an uninterrupted release runner instead of a CI job with a short timeout. The Job
+inherits the server's image pull Secrets, security context, node selector, and
+tolerations. It has no separate priority or resource settings.
 Upgrades run migrations while old Pods remain active, so migration SQL
 must be backward-compatible with the currently running application.
