@@ -65,6 +65,9 @@ application containers free of migration work, and gates Pod readiness on the sc
 ```text
 wait-for-postgres (init container, port probe)
   └── migrate
+       ├── take advisory lock 72707370, abort if another migration holds it
+       │     (a supervisor stops the run and terminates its PostgreSQL backends
+       │      if the lock disappears mid-migration)
        ├── read _prisma_migrations, refuse to continue on a failed record
        ├── list pending directories in prisma/migrations (sorted)
        ├── for each migration:
@@ -81,6 +84,20 @@ the chart's `appVersion` for `migrate.js`.
 
 Data migrations run **once per release**, not on every Pod start as before. They must
 be idempotent.
+
+The advisory lock makes the Job single-flight: if a second Job starts while one is
+still running — the usual cause is a retry after Helm's five-minute default timeout,
+which leaves the first Job alive — it exits immediately instead of executing the same
+DDL. The key is Prisma's own migration lock plus one, because `prisma migrate resolve`
+takes Prisma's key and would otherwise deadlock against the holder.
+
+Every five seconds the holder checks in `pg_locks` that its current backend still owns
+the lock; a replacement connection fails this check. Every schema and data migration
+command uses an `application_name` containing its Pod UID. On lock
+loss the supervisor kills the current process group, terminates only that Pod's
+backends, and waits up to 30 seconds for them to disappear. A new Job therefore cannot
+be terminated by the previous Job's cleanup. If cleanup cannot be confirmed, inspect
+PostgreSQL before retrying.
 
 ### 2.3 Connection timeouts
 
@@ -269,6 +286,8 @@ kubectl -n self-hosted get pods -l app.kubernetes.io/service=server
 | Job failed with `canceling statement due to lock timeout` | Another session holds a conflicting lock. End it and retry; failing fast is intentional. |
 | Interrupted index build left an `INVALID` index | Inspect it, then `DROP INDEX CONCURRENTLY <index>` before retrying. The chart never drops indexes. |
 | SQL applied but `resolve --applied` failed | Run `resolve --applied <name>` before retrying. Never replay the SQL. |
+| Job failed with `Another migration is already running` | Another Job is still migrating, usually the previous attempt after a Helm timeout. Wait for it to finish, then retry; do not delete it. |
+| Job stopped with `Lost the migration lock` | Its database session was killed — idle session timeout, administrator, or a proxy dropping idle connections. The run was aborted; find out why the session died. If backend cleanup also failed, inspect active backends before retrying. |
 | New Pods stuck in `Init`, old Pods serving | The schema is not current. Check the Job; the gate releases as soon as `migrate status` succeeds. |
 
 ### 8.3 One-off repair commands
@@ -315,6 +334,8 @@ still gates Pods on a current schema.
   it cannot tell whether an externally run data migration (or `migrate.js`) has
   completed.
 - Rollback is workload-only. Database rollback is not supported.
+- The lock is verified every five seconds, so a session killed in between leaves a
+  window of a few seconds in which a second Job could start.
 
 ## 10. Command reference
 

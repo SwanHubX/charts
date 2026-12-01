@@ -100,6 +100,147 @@ spec:
             - |
               set -euo pipefail
 
+              # Serialize schema and data migrations with a session lock. The key must
+              # differ from Prisma's 72707369 so `migrate resolve` does not block.
+              lock_ready="${HOME}/migration-lock.ready"
+              rm -f "$lock_ready"
+              LOCK_PID=""
+              release_lock() {
+                if [ -n "$LOCK_PID" ]; then
+                  kill "$LOCK_PID" 2>/dev/null || true
+                fi
+              }
+              trap release_lock EXIT
+              node <<'NODE' &
+              const fs = require('node:fs')
+              const { PrismaClient } = require('@prisma/client')
+              const url = new URL(process.env.DATABASE_URL)
+              url.searchParams.set('application_name',
+                `swanlab-migration-lock-${process.env.MIGRATION_RUN_ID}`)
+              const prisma = new PrismaClient({ datasourceUrl: url.toString() })
+              // Key < 2^32, so PostgreSQL records it as classid=0, objid=<key>.
+              const HELD =
+                "EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'" +
+                ' AND pid = pg_backend_pid() AND classid = 0 AND objid = 72707370) AS held'
+              async function main() {
+                const [state] = await prisma.$queryRawUnsafe(
+                  'SELECT pg_try_advisory_lock(72707370::bigint) AS ok')
+                if (!state || state.ok !== true) {
+                  console.error('Another migration is running against this database')
+                  process.exit(3)
+                }
+                fs.writeFileSync(process.env.HOME + '/migration-lock.ready', 'ok')
+                console.log('Migration lock acquired')
+                setInterval(() => {
+                  prisma.$queryRawUnsafe('SELECT ' + HELD).then(([now]) => {
+                    // A replacement session cannot already own this session lock.
+                    if (now.held !== true) throw new Error('advisory lock is no longer held')
+                  }).catch((error) => {
+                    console.error('Lost the migration lock: ' + error.message)
+                    process.exit(4)
+                  })
+                }, 5000)
+              }
+              main().catch((error) => {
+                console.error(error)
+                process.exit(5)
+              })
+              NODE
+              LOCK_PID=$!
+              lock_status=0
+              for ((i = 0; i < 60; i++)); do
+                [ -f "$lock_ready" ] && break
+                if ! kill -0 "$LOCK_PID" 2>/dev/null; then
+                  wait "$LOCK_PID" || lock_status=$?
+                  break
+                fi
+                sleep 1
+              done
+              if [ ! -f "$lock_ready" ]; then
+                case "$lock_status" in
+                  0) echo "Timed out acquiring the migration lock" >&2 ;;
+                  3) echo "Another migration is already running against this database" >&2 ;;
+                  *) echo "Could not acquire the migration lock (exit ${lock_status}); see the error above" >&2 ;;
+                esac
+                exit 1
+              fi
+
+              # Guarded commands use a per-Pod name; the original URL remains available
+              # to the lock holder and cleanup connection.
+              MIGRATION_URL=$(node <<'NODE'
+              const url = new URL(process.env.DATABASE_URL)
+              url.searchParams.set('application_name',
+                `swanlab-migration-${process.env.MIGRATION_RUN_ID}`)
+              process.stdout.write(url.toString())
+              NODE
+              )
+
+              # A disconnected client does not reliably stop its running statement.
+              # Terminate this run's backends and wait until PostgreSQL removes them.
+              terminate_migration_backends() {
+                node <<'NODE'
+              const { PrismaClient } = require('@prisma/client')
+              const prisma = new PrismaClient()
+              const appName = `swanlab-migration-${process.env.MIGRATION_RUN_ID}`
+              const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+              async function main() {
+                const rows = await prisma.$queryRaw`
+                  SELECT pg_terminate_backend(pid) AS ok
+                  FROM pg_stat_activity
+                  WHERE application_name = ${appName} AND pid <> pg_backend_pid()
+                `
+                console.error(`Signaled ${rows.length} migration backend(s)`)
+                const deadline = Date.now() + 30000
+                while (Date.now() < deadline) {
+                  const [row] = await prisma.$queryRaw`
+                    SELECT count(*)::int AS n FROM pg_stat_activity
+                    WHERE application_name = ${appName} AND pid <> pg_backend_pid()
+                  `
+                  if (row.n === 0) return
+                  await sleep(250)
+                }
+                throw new Error('Migration backends did not stop within 30s')
+              }
+              main().catch((error) => {
+                console.error('Could not clean up migration backends: ' + error.message)
+                process.exitCode = 1
+              }).finally(() => prisma.$disconnect())
+              NODE
+              }
+
+              check_lock() {
+                if kill -0 "$LOCK_PID" 2>/dev/null; then return 0; fi
+                if [ -n "${RUN_PID:-}" ]; then
+                  kill -TERM -"$RUN_PID" 2>/dev/null || kill -TERM "$RUN_PID" 2>/dev/null || true
+                  wait "$RUN_PID" 2>/dev/null || true
+                  RUN_PID=""
+                fi
+                echo "Lost the migration lock while running: $*" >&2
+                terminate_migration_backends || echo "Backend cleanup incomplete; inspect PostgreSQL before retrying" >&2
+                exit 1
+              }
+
+              run_guarded() {
+                RUN_PID=""
+                check_lock "$@"
+                # Override any operator-supplied application_name for every command,
+                # including resolve and migrate.js, so cleanup sees this run only.
+                setsid --wait env DATABASE_URL="$MIGRATION_URL" "$@" &
+                RUN_PID=$!
+                while kill -0 "$RUN_PID" 2>/dev/null; do
+                  check_lock "$@"
+                  sleep 1
+                done
+                local status=0
+                wait "$RUN_PID" || status=$?
+                RUN_PID=""
+                check_lock "$@"
+                if [ "$status" -ne 0 ]; then
+                  terminate_migration_backends || echo "Backend cleanup incomplete; inspect PostgreSQL before retrying" >&2
+                fi
+                return "$status"
+              }
+
               # Read migration history directly: Prisma's human-readable status output
               # does not list all pending migrations on a fresh database.
               # A read/query failure must stop the Job, never be treated as an empty list.
@@ -154,18 +295,18 @@ spec:
               #   - everything else: lock_timeout=5s, so a lock wait fails the Job
               #     instead of blocking the Pods that are still serving traffic
               sep="?"
-              case "$DATABASE_URL" in
+              case "$MIGRATION_URL" in
                 *\?*) sep="&" ;;
               esac
-              cic_url="${DATABASE_URL}${sep}options=-c%20statement_timeout%3D0"
-              ddl_url="${DATABASE_URL}${sep}options=-c%20lock_timeout%3D5000"
-              case "$DATABASE_URL" in
+              cic_url="${MIGRATION_URL}${sep}options=-c%20statement_timeout%3D0"
+              ddl_url="${MIGRATION_URL}${sep}options=-c%20lock_timeout%3D5000"
+              case "$MIGRATION_URL" in
                 *options=*)
                   # Operator pinned connection options: never stack a second one, but
                   # note that they then own statement_timeout / lock_timeout.
                   echo "DATABASE_URL already sets connection options; using it as-is" >&2
-                  cic_url="$DATABASE_URL"
-                  ddl_url="$DATABASE_URL"
+                  cic_url="$MIGRATION_URL"
+                  ddl_url="$MIGRATION_URL"
                   ;;
               esac
 
@@ -191,14 +332,14 @@ spec:
                   profile="lock-timeout=5s"
                 fi
                 echo "Applying ${name} (${profile})"
-                npx --no-install prisma db execute \
+                run_guarded npx --no-install prisma db execute \
                   --file "$file" \
                   --url "$url"
 
                 # Only retry bookkeeping, never automatically replay successful SQL.
                 resolved=0
                 for i in 1 2 3; do
-                  if npx --no-install prisma migrate resolve --applied "${name}"; then
+                  if run_guarded npx --no-install prisma migrate resolve --applied "${name}"; then
                     resolved=1
                     break
                   fi
@@ -211,15 +352,19 @@ spec:
               done
 
               echo "=== migration status (after schema migration) ==="
-              npx --no-install prisma migrate status
+              run_guarded npx --no-install prisma migrate status
               echo "=== data migration (VERSION=${VERSION}) ==="
-              node migrate.js
+              run_guarded node migrate.js
           env:
             - name: HOME
               value: /tmp
             # migrate.js must not fall back to 0.0.0 and reset the version table.
             - name: VERSION
               value: {{ .Chart.AppVersion | quote }}
+            - name: MIGRATION_RUN_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
