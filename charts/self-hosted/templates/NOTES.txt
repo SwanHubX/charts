@@ -29,3 +29,4 @@ Database Migration Notice:
 - If Helm times out, the Job may still be running. Check
   "kubectl -n {{ .Release.Namespace }} get jobs -l app.kubernetes.io/component={{ include "swanlab.name" . }}-server-migrate"
   before running the upgrade again.
+- Documentation: https://github.com/SwanHubX/charts/blob/main/docs/database-migration.md
