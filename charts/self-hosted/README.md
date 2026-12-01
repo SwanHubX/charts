@@ -43,8 +43,23 @@ records in `_prisma_migrations` (including databases with no migration history).
 It executes pending SQL files in order with `prisma db execute`, then records each
 success using `prisma migrate resolve --applied`. It does not parse the CLI's
 human-readable status output, change migration SQL, detect schema drift, or replay
-manual changes outside the migration directory. After verifying the schema status,
-`node migrate.js` performs application data migrations with the chart's `appVersion`
+manual changes outside the migration directory.
+
+Each statement is executed with the connection options it needs, so a migration
+never blocks the Pods that are still serving traffic:
+
+- A file whose entire content is a single `CREATE [UNIQUE] INDEX CONCURRENTLY`
+  statement runs with `statement_timeout=0`; a multi-hour index build is not
+  cancelled by a role or proxy timeout.
+- Every other statement keeps the server's `statement_timeout` but adds
+  `lock_timeout=5s`: if an `ALTER TABLE` cannot get its lock immediately, the Job
+  fails within seconds instead of queueing behind it and stalling application queries.
+
+If `primaryUrl` already carries `options=`, the Job does not add a second one. That
+URL then owns both timeouts and must set `statement_timeout=0` itself for concurrent
+index builds.
+
+After verifying the schema status, `node migrate.js` performs application data migrations with the chart's `appVersion`
 in `VERSION`; this step always runs when the migration Job is enabled.
 
 Server containers only start the application. A `wait-for-schema` initContainer
@@ -80,7 +95,11 @@ The fixed `backoffLimit: 0` prevents automatic DDL retries. Before retrying a re
 - Repair unresolved failed Prisma records manually. The Job refuses to proceed while
   any such record exists.
 - If an interrupted concurrent index build left an INVALID index, inspect and drop
-  that index with `DROP INDEX CONCURRENTLY` before retrying.
+  that index with `DROP INDEX CONCURRENTLY` before retrying. The chart never drops
+  indexes on its own.
+- If a non-index migration fails with `canceling statement due to lock timeout`, an
+  open transaction is holding a conflicting lock. Find and end it, then retry; the
+  Job deliberately fails fast instead of waiting behind it.
 - If SQL succeeded but recording it failed, run `prisma migrate resolve --applied
   <migration-name>` manually **before** rerunning the Job; do not replay that SQL.
   SQL execution and migration bookkeeping are separate operations, not an atomic pair.

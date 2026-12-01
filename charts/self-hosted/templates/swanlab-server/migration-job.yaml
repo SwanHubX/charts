@@ -129,11 +129,55 @@ spec:
               if [ -z "$pending" ]; then
                 echo "No pending migrations"
               fi
+
+              # Connection options for `prisma db execute`. Without them the server or
+              # role defaults apply: a large index build gets cancelled by
+              # statement_timeout, and any other DDL can sit on a lock wait while
+              # queueing every query of the still-running application behind it.
+              #   - single CREATE [UNIQUE] INDEX CONCURRENTLY: statement_timeout=0
+              #   - everything else: lock_timeout=5s, so a lock wait fails the Job
+              #     instead of blocking the Pods that are still serving traffic
+              sep="?"
+              case "$DATABASE_URL" in
+                *\?*) sep="&" ;;
+              esac
+              cic_url="${DATABASE_URL}${sep}options=-c%20statement_timeout%3D0"
+              ddl_url="${DATABASE_URL}${sep}options=-c%20lock_timeout%3D5000"
+              case "$DATABASE_URL" in
+                *options=*)
+                  # Operator pinned connection options: never stack a second one, but
+                  # note that they then own statement_timeout / lock_timeout.
+                  echo "DATABASE_URL already sets connection options; using it as-is" >&2
+                  cic_url="$DATABASE_URL"
+                  ddl_url="$DATABASE_URL"
+                  ;;
+              esac
+
+              # Conservative: only a file whose whole content is a single
+              # CREATE [UNIQUE] INDEX CONCURRENTLY statement gets the relaxed profile.
+              # Anything unclear falls back to lock_timeout, which fails fast.
+              is_concurrent_index() {
+                local body
+                body=$(sed -e 's/--.*$//' "$1" | sed -e '/^[[:space:]]*$/d' | tr '\n' ' ')
+                body=$(printf '%s' "$body" | tr -s '[:space:]' ' ')
+                body=$(printf '%s' "$body" | sed -e 's:/\*[^*]*\*/::g' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+                printf '%s' "$body" | grep -qiE '^CREATE[[:space:]]+(UNIQUE[[:space:]]+)?INDEX[[:space:]]+CONCURRENTLY' || return 1
+                [ "$(printf '%s' "$body" | tr -cd ';' | wc -c)" -le 1 ]
+              }
+
               for name in $pending; do
-                echo "Applying ${name}"
+                file="prisma/migrations/${name}/migration.sql"
+                if is_concurrent_index "$file"; then
+                  url="$cic_url"
+                  profile="concurrent-index"
+                else
+                  url="$ddl_url"
+                  profile="lock-timeout=5s"
+                fi
+                echo "Applying ${name} (${profile})"
                 npx --no-install prisma db execute \
-                  --file "prisma/migrations/${name}/migration.sql" \
-                  --schema prisma/schema.prisma
+                  --file "$file" \
+                  --url "$url"
 
                 # Only retry bookkeeping, never automatically replay successful SQL.
                 resolved=0
