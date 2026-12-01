@@ -55,10 +55,10 @@ application containers free of migration work, and gates Pod readiness on the sc
   used: deleting a Job does not stop the DDL it started.
 - `backoffLimit: 0` — a failed migration is never replayed automatically.
 - Successful hook Jobs are deleted (`hook-succeeded`); failed ones are kept for
-  inspection for 7 days (`ttlSecondsAfterFinished: 604800`).
+  inspection for 24 hours (`ttlSecondsAfterFinished: 86400`).
 - The init Job of a chart-managed PostgreSQL install carries
   `helm.sh/resource-policy: keep`, so a later upgrade or uninstall cannot delete it
-  while its DDL is still running. The same 7-day TTL removes it.
+  while its DDL is still running. The same 24-hour TTL removes it.
 
 ### 2.2 What the Job does
 
@@ -118,13 +118,13 @@ service:
   server:
     migration:
       enabled: true                  # default
-      activeDeadlineSeconds: 14400   # default, 4 hours for the whole Job
+      activeDeadlineSeconds: 7200    # default, 2 hours for the whole Job
 ```
 
 | Key | Default | Notes |
 |:--|:--|:--|
 | `enabled` | `true` | `false` removes the Job only. The schema gate stays, so the schema must be migrated externally. Migrations are **not** restored to container startup. |
-| `activeDeadlineSeconds` | `14400` | Bounds the whole Job, including waiting for PostgreSQL. Must stay below `helm --timeout`. Minimum `60`. |
+| `activeDeadlineSeconds` | `7200` | Bounds the whole Job, including waiting for PostgreSQL. Must stay below `helm --timeout`. Minimum `60`. |
 
 No other migration keys are accepted by `values.schema.json`; there are no separate
 `resources` or `priorityClassName` settings. The Job inherits the server's image pull
@@ -151,6 +151,10 @@ helm install swanlab-self-hosted swanlab/self-hosted -n self-hosted -f values.ya
 
 The init Job is a regular resource, so `--wait` waits for the application Deployments
 (which wait for the schema), and `--wait-for-jobs` waits for the Job directly.
+
+With the default `integrations.postgres.enabled=false` the chart runs PostgreSQL as a
+single-replica Deployment (`strategy: Recreate`) backed by one PVC: no failover, no
+replica, and a short outage whenever its Pod is replaced.
 
 Without `--wait`, `helm install` returns before the migration finishes and reports
 `deployed` even if the migration later fails. Check the Job:
@@ -183,14 +187,20 @@ completed Job fails on immutable fields; delete it first.
    WHERE xact_start IS NOT NULL AND now() - xact_start > interval '5 min';
    ```
 
-5. Set `--timeout` above `activeDeadlineSeconds` (4 hours by default), and run the
+5. Set `--timeout` above `activeDeadlineSeconds` (2 hours by default), and run the
    release from a session that will not be killed by a CI runner limit.
+
+The 2-hour default is a safety net, not a target: when a single statement runs longer,
+the Job is stopped mid-DDL and a `CREATE INDEX CONCURRENTLY` can leave an `INVALID`
+index behind. If one index build is expected to exceed it, raise
+`activeDeadlineSeconds` and `--timeout` together before the upgrade, or build that
+index manually outside the release.
 
 ### 5.2 Run the upgrade
 
 ```bash
 helm upgrade swanlab-self-hosted swanlab/self-hosted -n self-hosted -f values.yaml \
-  --timeout 5h
+  --timeout 3h
 ```
 
 The previous version keeps serving until the new Pods become ready:
@@ -224,6 +234,8 @@ because `prisma migrate status` exits `0` when the database is ahead of the imag
 
 For migrations that ship with the server image:
 
+- Directory names must match `<14-digit timestamp>_<name>` and contain a readable
+  `migration.sql`; anything else stops the Job before the first statement runs.
 - A file that builds an index on a large table must contain a single
   `CREATE [UNIQUE] INDEX CONCURRENTLY` statement and nothing else. Multiple statements
   make PostgreSQL run the batch in an implicit transaction, and
@@ -291,8 +303,10 @@ still gates Pods on a current schema.
 
 ## 9. Known limitations
 
-- Successful Job logs disappear with the Job (`hook-succeeded`). Only failed runs keep
-  their logs. If you need an audit trail, collect Pod logs before the next upgrade.
+- Successful hook Jobs are deleted as soon as they finish (`hook-succeeded`), so their
+  logs are gone; a failed run keeps its logs for 24 hours, and the init Job of a
+  chart-managed install keeps them for the same period. If you need an audit trail,
+  collect the Pod logs before the next upgrade.
 - The init Job of a chart-managed PostgreSQL install survives `helm uninstall` until
   its TTL expires.
 - No automatic handling of `INVALID` indexes, no `priorityClassName`, no separate Job
