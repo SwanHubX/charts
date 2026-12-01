@@ -238,8 +238,10 @@ kubectl -n self-hosted get jobs -l app.kubernetes.io/component=self-hosted-serve
 kubectl -n self-hosted logs job/swanlab-self-hosted-server-migrate-r4 -c migrate -f
 ```
 
-If Helm times out, the Job may still be running. Do not start another upgrade while it
-is: a new attempt creates a new Job that would migrate concurrently.
+If Helm times out, the Job may still be running. Check it before retrying. A retry
+creates a new revision Job, but the advisory lock makes it exit before executing DDL
+while the previous migration is active. Wait for the previous Job to finish and inspect
+its result before retrying.
 
 ## 6. Rolling back
 
