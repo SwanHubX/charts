@@ -116,6 +116,9 @@ service:
       # Set Helm --timeout longer than this, e.g. --timeout 3h. Raise both when a
       # single index build is expected to take longer.
       activeDeadlineSeconds: 7200
+      # Optional CPU/memory requests and limits for the migration Job container.
+      # Recommended in clusters with strict LimitRange or memory pressure.
+      resources: {}
     # Dedicated headless Service for metrics scraping (does not affect business traffic on the main Service)
     #   true  = create a <fullname>-monitor headless Service so Prometheus dns_sd can discover all Pod IPs
     #   false = do not create it (discover Pods yourself via kubernetes_sd_configs or other means)

@@ -125,8 +125,17 @@ spec:
           args:
             - |
               set -euo pipefail
+              last_out=""
               # Stay in Init until the schema is ready, even during long migrations.
-              until npx --no-install prisma migrate status >/dev/null 2>&1; do
+              while true; do
+                if out=$(npx --no-install prisma migrate status 2>&1); then
+                  echo "$out"
+                  break
+                fi
+                if [ "$out" != "$last_out" ]; then
+                  echo "$out" >&2
+                  last_out="$out"
+                fi
                 echo "Waiting for database migration..."
                 sleep 5
               done

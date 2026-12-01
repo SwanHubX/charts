@@ -350,7 +350,8 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean", "default": true },
-        "activeDeadlineSeconds": { "type": "integer", "minimum": 60 }
+        "activeDeadlineSeconds": { "type": "integer", "minimum": 60 },
+        "resources": { "$ref": "#/definitions/resources" }
       }
     },
     "standardService": {

@@ -25,10 +25,11 @@ service:
     migration:
       enabled: true                  # false: migrations are managed externally
       activeDeadlineSeconds: 7200    # keep helm --timeout above this
+      resources: {}                  # optional CPU/memory requests and limits
 ```
 
-Full documentation — execution model, connection timeouts, install/upgrade/rollback,
-migration file constraints, and failure handling:
+Full documentation — execution model, timeouts, install/upgrade/rollback,
+migration guidelines, and failure handling:
 [docs/database-migration.md](https://github.com/SwanHubX/charts/blob/main/docs/database-migration.md).
 
 Do not use `--atomic` (Helm 4: `--rollback-on-failure`) for an upgrade that contains

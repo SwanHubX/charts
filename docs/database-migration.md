@@ -22,11 +22,11 @@ Applies to chart `0.8.0` and later. The previous behavior — migrating from the
 Running `prisma migrate deploy` from the container command has three failure modes on
 large databases:
 
-1. Prisma runs migrations in a transaction and holds a fixed advisory lock (`72707369`)
-   with a 10-second timeout. A multi-hour `CREATE INDEX` on a large table, a Pod
-   restart, or a lock wait makes the migration fail, and the failure is recorded in
-   `_prisma_migrations` (`P3009`), so the next start fails again.
-2. Several replicas start at the same time and race for that lock.
+1. Multiple replicas start at the same time and race for Prisma's advisory lock
+   (`72707369`, 10-second acquire timeout): while one replica runs a long migration,
+   other replicas time out waiting for the lock and crash-loop.
+2. A Pod restart, eviction, or timeout mid-migration leaves an unfinished record in
+   `_prisma_migrations` (`P3009`), causing subsequent Pod starts to fail repeatedly.
 3. The container is considered ready before it listens on its port, so traffic reaches
    an application that is still migrating.
 
@@ -65,63 +65,54 @@ application containers free of migration work, and gates Pod readiness on the sc
 ```text
 wait-for-postgres (init container, port probe)
   └── migrate
-       ├── take advisory lock 72707370, abort if another migration holds it
-       │     (a supervisor stops the run and terminates its PostgreSQL backends
-       │      if the lock disappears mid-migration)
-       ├── read _prisma_migrations, refuse to continue on a failed record
-       ├── list pending directories in prisma/migrations (sorted)
-       ├── for each migration:
-       │     ├── choose connection options (see 2.3)
-       │     ├── prisma db execute --file <migration.sql> --url <url>
-       │     └── prisma migrate resolve --applied <name>   (retried 3x / 2s)
-       ├── prisma migrate status                            (verification)
-       └── node migrate.js                                  (data migrations)
+       ├── tag DATABASE_URL with per-Pod application_name (for SIGTERM cleanup)
+       ├── prisma migrate deploy       (verbatim SQL execution + Prisma advisory lock 72707369)
+       ├── prisma migrate status       (verification)
+       └── node migrate.js             (data migrations)
 ```
 
-It does not use `prisma migrate deploy`, does not parse the human-readable status
-output, does not rewrite SQL, and does not detect schema drift. `VERSION` is set from
-the chart's `appVersion` for `migrate.js`.
+The Job executes `swanlab-server`'s migrations verbatim via `prisma migrate deploy` —
+it does not parse or match SQL, does not rewrite statements, and does not override
+PostgreSQL connection timeout options (`statement_timeout` / `lock_timeout`). Schema
+and locking behavior are owned by the server's migration SQL and database connection
+configuration. `VERSION` is set from the chart's `appVersion` for `migrate.js`.
 
 Data migrations run **once per release**, not on every Pod start as before. They must
 be idempotent.
 
-The advisory lock makes the Job single-flight: if a second Job starts while one is
-still running — the usual cause is a retry after Helm's five-minute default timeout,
-which leaves the first Job alive — it exits immediately instead of executing the same
-DDL. The key is Prisma's own migration lock plus one, because `prisma migrate resolve`
-takes Prisma's key and would otherwise deadlock against the holder.
+Prisma's built-in PostgreSQL advisory lock (`72707369`) serializes schema migrations:
+if a second Job starts while one is still running — the usual cause is a retry after
+Helm's five-minute default timeout, which leaves the first Job alive — the second Job
+fails after 10 seconds (`P1002`) before executing any DDL. Prisma's PostgreSQL engine
+splits migration files into individual statements executed via simple queries, so
+non-transactional statements such as `CREATE INDEX CONCURRENTLY` and
+`DROP INDEX CONCURRENTLY` work natively in `prisma migrate deploy`.
 
-Every five seconds the holder checks in `pg_locks` that its current backend still owns
-the lock; a replacement connection fails this check. Every schema and data migration
-command uses an `application_name` containing its Pod UID. On lock
-loss the supervisor kills the current process group, terminates only that Pod's
-backends, and waits up to 30 seconds for them to disappear. A new Job therefore cannot
-be terminated by the previous Job's cleanup. If cleanup cannot be confirmed, inspect
-PostgreSQL before retrying.
+Every migration command runs in its own process group with a per-Pod `application_name`
+(`swanlab-migration-<pod-uid>`). If the Job receives `SIGTERM` or `SIGINT` (for
+example when `activeDeadlineSeconds` expires or the Pod is evicted), the signal trap
+terminates the local process group and calls `pg_terminate_backend` only for that
+Pod's active PostgreSQL backends within the 60-second `terminationGracePeriodSeconds`
+window, preventing orphaned DDL from continuing after the Pod exits.
 
 ### 2.3 Connection timeouts
 
-Each migration is executed with the connection options it needs:
+The chart does not inject `statement_timeout` or `lock_timeout` into `DATABASE_URL`:
 
-| Migration file | `statement_timeout` | `lock_timeout` |
-|:--|:--|:--|
-| entire file is a single `CREATE [UNIQUE] INDEX CONCURRENTLY` | `0` | unchanged |
-| anything else (including unclear matches) | server default | `5s` |
-
-- A large index build is not cancelled by a role or proxy `statement_timeout`.
-- Every other statement fails within seconds when it cannot obtain its lock, instead
-  of queueing behind it — and stalling every query of the application that is still
-  serving.
-- Detection is conservative: comments and blank lines are stripped and the whole file
-  must be one statement; anything ambiguous gets `lock_timeout`.
-- If `primaryUrl` already contains `options=`, the chart adds nothing and that URL owns
-  both timeouts.
+- If a migration intentionally acquires a lock or needs a custom `lock_timeout` /
+  `statement_timeout`, declare it explicitly inside the server's `migration.sql` (for
+  example `SET statement_timeout = 0;` / `RESET statement_timeout;`) or configure it on
+  the database role / `primaryUrl`.
+- If a managed PostgreSQL role enforces a short default `statement_timeout`, ensure
+  long-running index builds either override it in SQL or connect with an appropriate
+  timeout in `primaryUrl`.
 
 ### 2.4 Schema gate and probes
 
 - The `wait-for-schema` init container polls `prisma migrate status` every 5 seconds
   with no timeout of its own: a Pod stays in `Init` during a long migration instead of
-  restarting. It logs `Waiting for database migration...` on each attempt.
+  restarting. It prints `prisma migrate status` output whenever the status changes and
+  logs `Waiting for database migration...` while waiting.
 - The gate is always rendered, including when `migration.enabled=false`.
 - `prisma migrate status` also exits `0` when the database is **ahead** of the image
   (extra applied migrations), which is what makes application rollback work.
@@ -136,16 +127,18 @@ service:
     migration:
       enabled: true                  # default
       activeDeadlineSeconds: 7200    # default, 2 hours for the whole Job
+      resources: {}                  # optional CPU/memory requests and limits
 ```
 
 | Key | Default | Notes |
 |:--|:--|:--|
 | `enabled` | `true` | `false` removes the Job only. The schema gate stays, so the schema must be migrated externally. Migrations are **not** restored to container startup. |
 | `activeDeadlineSeconds` | `7200` | Bounds the whole Job, including waiting for PostgreSQL. Must stay below `helm --timeout`. Minimum `60`. |
+| `resources` | `{}` | Optional Kubernetes `requests`/`limits` for the `migrate` container. Recommended in clusters with strict `LimitRange` or memory pressure so long migrations are not evicted as BestEffort Pods. |
 
-No other migration keys are accepted by `values.schema.json`; there are no separate
-`resources` or `priorityClassName` settings. The Job inherits the server's image pull
-Secrets, security context, node selector, and tolerations.
+No other migration keys are accepted by `values.schema.json`; there is no separate
+`priorityClassName` setting. The Job inherits the server's image pull Secrets,
+security context, node selector, and tolerations.
 
 ## 4. Installing
 
@@ -192,8 +185,8 @@ completed Job fails on immutable fields; delete it first.
 ### 5.1 Before you start
 
 1. Take a PostgreSQL snapshot or logical backup.
-2. Point `primaryUrl` at the primary directly, not at a transaction pooler: poolers
-   rewrite or drop `options=`, which is what carries `statement_timeout=0`.
+2. Point `primaryUrl` at the primary directly, not at a transaction pooler: Prisma's
+   session advisory lock (`72707369`) requires a direct session connection.
 3. Leave free disk space of roughly the largest index being built.
 4. Close long-running transactions — `CREATE INDEX CONCURRENTLY` waits for every
    transaction that can still see the table:
@@ -253,17 +246,16 @@ because `prisma migrate status` exits `0` when the database is ahead of the imag
 
 For migrations that ship with the server image:
 
-- Directory names must match `<14-digit timestamp>_<name>` and contain a readable
-  `migration.sql`; anything else stops the Job before the first statement runs.
-- A file that builds an index on a large table must contain a single
-  `CREATE [UNIQUE] INDEX CONCURRENTLY` statement and nothing else. Multiple statements
-  make PostgreSQL run the batch in an implicit transaction, and
-  `CREATE INDEX CONCURRENTLY` is rejected there.
 - Every migration must stay compatible with the version that is still running during
-  the upgrade: add tables, add nullable columns, build indexes concurrently. No
+  the upgrade: add tables, add nullable columns, build/drop indexes concurrently. No
   destructive renames or drops in the same release as the code change.
-- Avoid long `UPDATE`/backfill statements in a migration file; `migrate.js` runs after
-  the schema with the same deadline.
+- For large tables, use non-blocking DDL (`CREATE [UNIQUE] INDEX CONCURRENTLY`,
+  `DROP INDEX CONCURRENTLY`) and avoid long blocking `ALTER TABLE` or `UPDATE`
+  backfills in schema migrations; `migrate.js` runs after the schema with the same
+  deadline.
+- If a migration needs specific session timeouts (such as `SET statement_timeout = 0;`
+  for a long index build or `SET lock_timeout = '5s';` for sensitive DDL), set and
+  `RESET` them explicitly in the migration SQL rather than relying on the chart.
 
 ## 8. Troubleshooting
 
@@ -283,14 +275,12 @@ kubectl -n self-hosted get pods -l app.kubernetes.io/service=server
 | Symptom | Action |
 |:--|:--|
 | Helm/CI timed out, Job still `Running` | Wait for the Job. When it completes, rerun the upgrade with a longer `--timeout`; recorded migrations are skipped. |
-| Job failed on `statement_timeout` | The connection is going through a pooler or the role enforces a timeout. Connect directly, or set `statement_timeout=0` in `primaryUrl`'s `options=`. |
-| Job failed with `Unresolved failed migrations` (`P3009`) | Verify the migration left no partial structure, then run `prisma migrate resolve --rolled-back <name>` (8.3) and retry. |
-| Job failed with `canceling statement due to lock timeout` | Another session holds a conflicting lock. End it and retry; failing fast is intentional. |
-| Interrupted index build left an `INVALID` index | Inspect it, then `DROP INDEX CONCURRENTLY <index>` before retrying. The chart never drops indexes. |
-| SQL applied but `resolve --applied` failed | Run `resolve --applied <name>` before retrying. Never replay the SQL. |
-| Job failed with `Another migration is already running` | Another Job is still migrating, usually the previous attempt after a Helm timeout. Wait for it to finish, then retry; do not delete it. |
-| Job stopped with `Lost the migration lock` | Its database session was killed — idle session timeout, administrator, or a proxy dropping idle connections. The run was aborted; find out why the session died. If backend cleanup also failed, inspect active backends before retrying. |
-| New Pods stuck in `Init`, old Pods serving | The schema is not current. Check the Job; the gate releases as soon as `migrate status` succeeds. |
+| Job failed on `statement_timeout` | The PostgreSQL server, role, or proxy enforces a statement timeout. Connect directly, set `statement_timeout=0` in `primaryUrl`'s `options=`, or override it inside the migration SQL. |
+| Job failed with `P3009` (failed migrations found) | Verify the migration left no partial structure (or `INVALID` index), then run `prisma migrate resolve --rolled-back <name>` (8.3) and retry. |
+| Interrupted index build left an `INVALID` index | Inspect it, `DROP INDEX CONCURRENTLY <index>`, resolve the failed record (`--rolled-back`), then retry. The chart never drops indexes. |
+| Job failed with `P1002` (timed out acquiring advisory lock `72707369`) | Another migration Job is still running, usually the previous attempt after a Helm timeout. Wait for it to finish, then retry; do not delete it. |
+| Job stopped on `SIGTERM` / `activeDeadlineSeconds` | The Job terminated its PostgreSQL backends before exiting. Check `pg_stat_activity` if cleanup logged incomplete, clean up any `INVALID` index and `P3009` record, then raise `activeDeadlineSeconds` / `--timeout` before retrying. |
+| New Pods stuck in `Init`, old Pods serving | The schema is not current. Inspect `wait-for-schema` and migration Job logs; the gate releases as soon as `migrate status` succeeds. |
 
 ### 8.3 One-off repair commands
 
@@ -330,14 +320,13 @@ still gates Pods on a current schema.
   collect the Pod logs before the next upgrade.
 - The init Job of a chart-managed PostgreSQL install survives `helm uninstall` until
   its TTL expires.
-- No automatic handling of `INVALID` indexes, no `priorityClassName`, no separate Job
-  resources.
+- No automatic handling of `INVALID` indexes and no `priorityClassName`.
 - The schema gate only checks `prisma migrate status`. With `migration.enabled=false`
-  it cannot tell whether an externally run data migration (or `migrate.js`) has
+  or during a chart-managed fresh install, it cannot tell whether `migrate.js` has
   completed.
 - Rollback is workload-only. Database rollback is not supported.
-- The lock is verified every five seconds, so a session killed in between leaves a
-  window of a few seconds in which a second Job could start.
+- Prisma's advisory lock (`72707369`) covers `prisma migrate deploy` only; `migrate.js`
+  runs afterward and must remain idempotent.
 
 ## 10. Command reference
 
