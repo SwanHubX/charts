@@ -62,18 +62,21 @@ migration Job separately.
 
 ### Failure handling
 
-Failed Jobs are retained; successful Jobs are deleted. Inspect failures with:
+Failed Jobs are retained (7 days, then removed by TTL); successful Jobs are deleted.
+The Job is named after the release revision, so every attempt has its own Job:
 
 ```bash
-kubectl -n self-hosted logs job/swanlab-self-hosted-server-migrate -c migrate
+kubectl -n self-hosted get jobs -l app.kubernetes.io/component=self-hosted-server-migrate
+kubectl -n self-hosted logs job/swanlab-self-hosted-server-migrate-r1 -c migrate
 ```
 
 The fixed `backoffLimit: 0` prevents automatic DDL retries. Before retrying a release:
 
 - A Helm timeout does not necessarily stop the Job. Check its status and logs first.
-  Do not rerun an upgrade while it is still migrating: `before-hook-creation` deletes
-  the previous Job and can interrupt active DDL. If it finished successfully, retry
-  the same target version with a longer Helm timeout; recorded migrations are skipped.
+  Do not rerun an upgrade while it is still migrating: a new attempt creates a new
+  revision-suffixed Job, so it would migrate concurrently with the running one.
+  If the Job finished successfully, retry the same target version with a longer
+  Helm timeout; recorded migrations are skipped.
 - Repair unresolved failed Prisma records manually. The Job refuses to proceed while
   any such record exists.
 - If an interrupted concurrent index build left an INVALID index, inspect and drop

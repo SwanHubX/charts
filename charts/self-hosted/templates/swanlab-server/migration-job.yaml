@@ -2,7 +2,9 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "swanlab.server.fullname" . }}-migrate
+  # Revision suffix: a retried upgrade must create a new Job instead of
+  # patching (or replacing) the previous attempt.
+  name: {{ include "swanlab.server.fullname" . }}-migrate-r{{ .Release.Revision }}
   labels:
     {{- include "swanlab.server.migration.labels" . | nindent 4 }}
   annotations:
@@ -12,10 +14,14 @@ metadata:
     "helm.sh/hook": post-install,pre-upgrade
     {{- end }}
     "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+    # Never delete the previous attempt: without before-hook-creation a retried
+    # upgrade cannot interrupt a migration that is still running.
+    "helm.sh/hook-delete-policy": hook-succeeded
 spec:
   # Never automatically replay failed DDL; inspect the retained Job first.
   backoffLimit: 0
+  # Bound the retained failure evidence for operators who never clean up.
+  ttlSecondsAfterFinished: 604800
   activeDeadlineSeconds: {{ .Values.service.server.migration.activeDeadlineSeconds }}
   template:
     metadata:
