@@ -16,9 +16,12 @@ Schema migrations run in a dedicated Helm hook Job using the server image:
 - Upgrades: `pre-upgrade`, before any business Deployment is updated.
 - Fresh installs with external PostgreSQL: `pre-install`. The database, its existing
   credentials Secret, and image pull Secrets must already be available.
-- Fresh installs with chart-managed PostgreSQL: `post-install`, after PostgreSQL is
-  created. **Do not use `--wait` or `--atomic` for these installs**: server Pods wait
-  for the schema, so waiting for readiness before running the hook would deadlock.
+- Fresh installs with chart-managed PostgreSQL: a regular (non-hook) Job named
+  `<fullname>-migrate-init`, created together with PostgreSQL. Because it is a normal
+  resource and not a `post-install` hook, `helm install --wait` (and `--wait-for-jobs`)
+  waits for it instead of deadlocking against the schema gate. It is not rendered on
+  upgrades, and `helm.sh/resource-policy: keep` prevents an upgrade (or an uninstall)
+  from deleting it while its DDL is still running; the 7-day TTL removes it afterwards.
 
 Set a Helm timeout longer than `service.server.migration.activeDeadlineSeconds`
 (default: 14400 seconds / 4 hours for the entire Job, not each SQL file):
@@ -108,6 +111,9 @@ The Job is named after the release revision, so every attempt has its own Job:
 kubectl -n self-hosted get jobs -l app.kubernetes.io/component=self-hosted-server-migrate
 kubectl -n self-hosted logs job/swanlab-self-hosted-server-migrate-r1 -c migrate
 ```
+
+The first install of a release with chart-managed PostgreSQL uses `...-migrate-init`
+instead of a revision-suffixed name.
 
 The fixed `backoffLimit: 0` prevents automatic DDL retries. Before retrying a release:
 

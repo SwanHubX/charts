@@ -2,24 +2,36 @@
        upgrade that reuses the previous release's values. */}}
 {{- $migration := .Values.service.server.migration | default dict }}
 {{- if or (not (hasKey $migration "enabled")) $migration.enabled }}
+{{- /* A chart-managed PostgreSQL does not exist yet during pre-install, and a
+       post-install hook only runs after the server Deployment is ready - which
+       needs the schema this Job creates. Install such a Job as a regular
+       resource instead, so `helm install --wait` terminates. */}}
+{{- $internalInstall := and .Release.IsInstall (not .Values.integrations.postgres.enabled) }}
 apiVersion: batch/v1
 kind: Job
 metadata:
+  {{- if $internalInstall }}
+  name: {{ include "swanlab.server.fullname" . }}-migrate-init
+  labels:
+    {{- include "swanlab.server.migration.labels" . | nindent 4 }}
+  annotations:
+    # Keep a later upgrade from deleting this resource (it is not rendered on
+    # upgrades): dropping the Job while its DDL still runs would let the
+    # pre-upgrade Job start a second migration on the same schema.
+    "helm.sh/resource-policy": keep
+  {{- else }}
   # Revision suffix: a retried upgrade must create a new Job instead of
   # patching (or replacing) the previous attempt.
   name: {{ include "swanlab.server.fullname" . }}-migrate-r{{ .Release.Revision }}
   labels:
     {{- include "swanlab.server.migration.labels" . | nindent 4 }}
   annotations:
-    {{- if .Values.integrations.postgres.enabled }}
     "helm.sh/hook": pre-install,pre-upgrade
-    {{- else }}
-    "helm.sh/hook": post-install,pre-upgrade
-    {{- end }}
     "helm.sh/hook-weight": "-5"
     # Never delete the previous attempt: without before-hook-creation a retried
     # upgrade cannot interrupt a migration that is still running.
     "helm.sh/hook-delete-policy": hook-succeeded
+  {{- end }}
 spec:
   # Never automatically replay failed DDL; inspect the retained Job first.
   backoffLimit: 0
