@@ -24,7 +24,7 @@ service:
   server:
     migration:
       enabled: true                  # false: migrations are managed externally
-      activeDeadlineSeconds: 14400   # keep helm --timeout above this
+      activeDeadlineSeconds: 7200    # keep helm --timeout above this
 ```
 
 Full documentation — execution model, connection timeouts, install/upgrade/rollback,

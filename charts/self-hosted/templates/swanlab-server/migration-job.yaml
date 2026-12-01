@@ -35,9 +35,10 @@ metadata:
 spec:
   # Never automatically replay failed DDL; inspect the retained Job first.
   backoffLimit: 0
-  # Bound the retained failure evidence for operators who never clean up.
-  ttlSecondsAfterFinished: 604800
-  activeDeadlineSeconds: {{ default 14400 $migration.activeDeadlineSeconds }}
+  # Remove the Job one day after it finishes: enough to inspect a failure,
+  # short enough not to accumulate finished Jobs.
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: {{ default 7200 $migration.activeDeadlineSeconds }}
   template:
     metadata:
       labels:

@@ -112,9 +112,10 @@ service:
     migration:
       # Disable only when migrations are managed externally; wait-for-schema still runs.
       enabled: true
-      # Whole Job timeout (4 hours), including schema and application data migrations.
-      # Set Helm --timeout longer than this, e.g. --timeout 5h.
-      activeDeadlineSeconds: 14400
+      # Whole Job timeout (2 hours), including schema and application data migrations.
+      # Set Helm --timeout longer than this, e.g. --timeout 3h. Raise both when a
+      # single index build is expected to take longer.
+      activeDeadlineSeconds: 7200
     # Dedicated headless Service for metrics scraping (does not affect business traffic on the main Service)
     #   true  = create a <fullname>-monitor headless Service so Prometheus dns_sd can discover all Pod IPs
     #   false = do not create it (discover Pods yourself via kubernetes_sd_configs or other means)
