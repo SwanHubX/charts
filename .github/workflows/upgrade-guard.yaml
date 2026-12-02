@@ -6,8 +6,8 @@ name: 'Helm Upgrade Guard'
 # helm upgrade 必失败”的改动。
 #
 # 覆盖范围：self-hosted chart 的默认 values；release name 取 README 的
-# swanlab-self-hosted。自定义 values、--reuse-values 与真实安装/升级仍由
-# Factory tests/deploy 验证。
+# swanlab-self-hosted。上一版按 install 渲染，当前 chart 按 upgrade 渲染。
+# 自定义 values、--reuse-values 与真实安装/升级仍由 Factory tests/deploy 验证。
 
 on:
   pull_request:

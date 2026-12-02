@@ -54,6 +54,8 @@ def load_statefulsets(path):
 
 
 def normalize(field, value):
+    if field in ("serviceName", "podManagementPolicy") and value == "":
+        return DEFAULTS[field]
     if field in DEFAULTS and value is None:
         return DEFAULTS[field]
     return value
@@ -81,9 +83,11 @@ def main(argv):
         return 2
 
     failures = []
+    removed = []
     for name, old in previous.items():
         new = current.get(name)
         if new is None:
+            removed.append(name)
             print(
                 f"warning: {name}: StatefulSet 在新 chart 中不存在（删除或重命名）。"
                 "请确认 PVC 与数据保留策略；该变化不会因不可变字段导致 upgrade 失败。",
@@ -113,12 +117,14 @@ def main(argv):
     if failures:
         print("StatefulSet immutable fields changed; an in-place `helm upgrade` will fail.", file=sys.stderr)
         print("Keep the existing value, or document the delete/recreate step before releasing.", file=sys.stderr)
-        print("`revisionHistoryLimit` is checked because the chart supports Kubernetes <= 1.32.", file=sys.stderr)
+        if any("revisionHistoryLimit" in failure for failure in failures):
+            print("`revisionHistoryLimit` is checked because the chart supports Kubernetes <= 1.32.", file=sys.stderr)
         for failure in failures:
             print(f"\n- {failure}", file=sys.stderr)
         return 1
 
-    print(f"OK: no immutable StatefulSet changes ({len(previous)} previous StatefulSet(s) checked)")
+    suffix = f"; removed/renamed: {', '.join(removed)}" if removed else ""
+    print(f"OK: no immutable StatefulSet changes ({len(previous)} previous StatefulSet(s) checked){suffix}")
     return 0
 
 
