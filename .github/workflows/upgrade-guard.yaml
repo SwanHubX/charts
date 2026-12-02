@@ -1,0 +1,63 @@
+name: 'Helm Upgrade Guard'
+
+# lint/template 只能证明 chart 渲染成功，不能证明存量 release 可以原地升级。
+# StatefulSet 的 volumeClaimTemplates、selector 等字段不可修改，这里把最近一个
+# self-hosted-* 发布 tag 与当前 chart 一起渲染并比较，提前拦住“渲染成功但
+# helm upgrade 必失败”的改动。
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'charts/**'
+      - '.github/scripts/**'
+      - '.github/workflows/upgrade-guard.yaml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'charts/**'
+      - '.github/scripts/**'
+      - '.github/workflows/upgrade-guard.yaml'
+
+concurrency:
+  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  statefulset-immutable-fields:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+
+    steps:
+      - name: ⬇️ Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🛠️ Set up Helm
+        uses: azure/setup-helm@v4.3.0
+        with:
+          version: v3.14.4
+
+      - name: 🐍 Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: 🧭 Compare immutable StatefulSet fields with the latest release
+        run: |
+          set -euo pipefail
+          tag=$(git describe --tags --abbrev=0 --match 'self-hosted-*' HEAD || true)
+          if [ -z "$tag" ]; then
+            echo "没有找到 self-hosted-* 发布 tag，跳过升级兼容检查。"
+            exit 0
+          fi
+          echo "上一发布版：${tag}"
+          prev_dir=$(mktemp -d)
+          git archive "$tag" charts/self-hosted | tar -x -C "$prev_dir"
+          helm template swanlab "$prev_dir/charts/self-hosted" -n self-hosted > "$prev_dir/previous.yaml"
+          helm template swanlab charts/self-hosted -n self-hosted > "$prev_dir/current.yaml"
+          python3 .github/scripts/check-statefulset-upgrade.py \
+            "$prev_dir/previous.yaml" "$prev_dir/current.yaml"
