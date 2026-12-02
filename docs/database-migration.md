@@ -56,9 +56,9 @@ application containers free of migration work, and gates Pod readiness on the sc
 - `backoffLimit: 0` — a failed migration is never replayed automatically.
 - Successful hook Jobs are deleted (`hook-succeeded`); failed ones are kept for
   inspection for 24 hours (`ttlSecondsAfterFinished: 86400`).
-- The init Job of a chart-managed PostgreSQL install carries
-  `helm.sh/resource-policy: keep`, so a later upgrade or uninstall cannot delete it
-  while its DDL is still running. The same 24-hour TTL removes it.
+- The init Job of a chart-managed PostgreSQL install is created and deleted with the
+  release: `helm uninstall` removes it (stopping a running migration), so the same
+  release name can be installed again right away.
 
 ### 2.2 What the Job does
 
@@ -163,7 +163,9 @@ helm install swanlab-self-hosted swanlab/self-hosted -n self-hosted -f values.ya
 ```
 
 The init Job is a regular resource, so `--wait` waits for the application Deployments
-(which wait for the schema), and `--wait-for-jobs` waits for the Job directly.
+(which wait for the schema), and `--wait-for-jobs` waits for the Job directly. It is
+removed with the release, so a failed install can be uninstalled and retried under the
+same name.
 
 With the default `integrations.postgres.enabled=false` the chart runs PostgreSQL as a
 single-replica Deployment (`strategy: Recreate`) backed by one PVC: no failover, no
@@ -318,11 +320,9 @@ still gates Pods on a current schema.
 ## 9. Known limitations
 
 - Successful hook Jobs are deleted as soon as they finish (`hook-succeeded`), so their
-  logs are gone; a failed run keeps its logs for 24 hours, and the init Job of a
-  chart-managed install keeps them for the same period. If you need an audit trail,
-  collect the Pod logs before the next upgrade.
-- The init Job of a chart-managed PostgreSQL install survives `helm uninstall` until
-  its TTL expires.
+  logs are gone; a failed run keeps its logs for 24 hours. The init Job of a
+  chart-managed install is removed by `helm uninstall` or the next successful upgrade,
+  so collect its logs first.
 - No automatic handling of `INVALID` indexes and no `priorityClassName`.
 - The schema gate only checks `prisma migrate status`. With `migration.enabled=false`
   or during a chart-managed fresh install, it cannot tell whether `migrate.js` has

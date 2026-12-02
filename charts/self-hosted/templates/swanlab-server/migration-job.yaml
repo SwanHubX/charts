@@ -11,14 +11,11 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   {{- if $internalInstall }}
+  # Regular resource, not a hook: created and deleted with the release, so the same
+  # release name can be installed again after an uninstall.
   name: {{ include "swanlab.server.fullname" . }}-migrate-init
   labels:
     {{- include "swanlab.server.migration.labels" . | nindent 4 }}
-  annotations:
-    # Keep a later upgrade from deleting this resource (it is not rendered on
-    # upgrades): dropping the Job while its DDL still runs would let the
-    # pre-upgrade Job start a second migration on the same schema.
-    "helm.sh/resource-policy": keep
   {{- else }}
   # Revision suffix: a retried upgrade must create a new Job instead of
   # patching (or replacing) the previous attempt.
