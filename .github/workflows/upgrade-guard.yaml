@@ -1,0 +1,80 @@
+name: 'Helm Upgrade Guard'
+
+# lint/template 只能证明 chart 渲染成功，不能证明存量 release 可以原地升级。
+# StatefulSet 的 volumeClaimTemplates、selector 等字段不可修改，这里把最近一个
+# self-hosted-* 发布 tag 与当前 chart 一起渲染并比较，提前拦住“渲染成功但
+# helm upgrade 必失败”的改动。
+#
+# 覆盖范围：self-hosted chart 的默认 values；release name 取 README 的
+# swanlab-self-hosted。上一版按 install 渲染，当前 chart 按 upgrade 渲染。
+# 自定义 values、--reuse-values 与真实安装/升级仍由 Factory tests/deploy 验证。
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'charts/self-hosted/**'
+      - '.github/scripts/**'
+      - '.github/workflows/upgrade-guard.yaml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'charts/self-hosted/**'
+      - '.github/scripts/**'
+      - '.github/workflows/upgrade-guard.yaml'
+
+concurrency:
+  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  statefulset-immutable-fields:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+
+    steps:
+      - name: ⬇️ Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 🛠️ Set up Helm
+        uses: azure/setup-helm@v4.3.0
+        with:
+          version: v3.14.4
+
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 📦 Install PyYAML
+        run: python3 -m pip install --quiet 'pyyaml==6.0.2'
+
+      - name: 🧭 Compare immutable StatefulSet fields with the latest release
+        env:
+          # PR 上用 base 分支的提交找最近 tag，避免 PR 分支自带 tag 改变基线；
+          # push 到 main 时用当前提交。
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          tag=$(git describe --tags --abbrev=0 --match 'self-hosted-*' "$BASE_SHA" || true)
+          if [ -z "$tag" ]; then
+            echo "没有找到 self-hosted-* 发布 tag，跳过升级兼容检查。"
+            exit 0
+          fi
+          echo "上一发布版：${tag}"
+          prev_dir=$(mktemp -d)
+          trap 'rm -rf "$prev_dir"' EXIT
+          git archive "$tag" charts/self-hosted | tar -x -C "$prev_dir"
+          helm template swanlab-self-hosted "$prev_dir/charts/self-hosted" -n self-hosted \
+            > "$prev_dir/previous.yaml"
+          helm template swanlab-self-hosted charts/self-hosted -n self-hosted --is-upgrade \
+            > "$prev_dir/current.yaml"
+          python3 .github/scripts/check-statefulset-upgrade.py \
+            "$prev_dir/previous.yaml" "$prev_dir/current.yaml"
