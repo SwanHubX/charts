@@ -62,7 +62,8 @@ vector:
     tag: "0.51.1-debian"
     pullPolicy: "IfNotPresent"
   sinks:
-    # Ensure bufferMaxSize is smaller than persistence.storageSize / 3.
+    # Four disk buffers (one per sink) share the PVC below; 4 x this value must stay
+    # below persistence.storageSize.
     bufferMaxSize: 10737418240 # 10Gi
   customLabels: {}
   customAnnotations: {}
@@ -73,9 +74,9 @@ vector:
   resources: {}
   persistence:
     storageClass: ""
-    # At least 60Gi is recommended for Vector to store logs.
-    # Ensure storageSize is at least 3 times the bufferMaxSize.
-    storageSize: "40Gi"
+    # Holds four 10Gi disk buffers plus filesystem headroom.
+    # Existing releases should keep the size already provisioned.
+    storageSize: "60Gi"
   # Dedicated headless Service for metrics scraping (does not affect business traffic on the main Service)
   #   true  = create a <fullname>-monitor headless Service so Prometheus dns_sd can discover all Pod IPs
   #   false = do not create it (discover Pods yourself via kubernetes_sd_configs or other means)
@@ -107,6 +108,17 @@ service:
     customTolerations: []
     customNodeSelector: {}
     resources: {}
+    # Database migrations run once per Helm release, not in application containers.
+    migration:
+      # Disable only when migrations are managed externally; wait-for-schema still runs.
+      enabled: true
+      # Whole Job timeout (2 hours), including schema and application data migrations.
+      # Set Helm --timeout longer than this, e.g. --timeout 3h. Raise both when a
+      # single index build is expected to take longer.
+      activeDeadlineSeconds: 7200
+      # Optional CPU/memory requests and limits for the migration Job container.
+      # Recommended in clusters with strict LimitRange or memory pressure.
+      resources: {}
     # Dedicated headless Service for metrics scraping (does not affect business traffic on the main Service)
     #   true  = create a <fullname>-monitor headless Service so Prometheus dns_sd can discover all Pod IPs
     #   false = do not create it (discover Pods yourself via kubernetes_sd_configs or other means)

@@ -1,0 +1,240 @@
+{{- /* Tolerate releases installed before service.server.migration existed, e.g. an
+       upgrade that reuses the previous release's values. */}}
+{{- $migration := .Values.service.server.migration | default dict }}
+{{- if or (not (hasKey $migration "enabled")) $migration.enabled }}
+{{- /* A chart-managed PostgreSQL does not exist yet during pre-install, and a
+       post-install hook only runs after the server Deployment is ready - which
+       needs the schema this Job creates. Install such a Job as a regular
+       resource instead, so `helm install --wait` terminates. */}}
+{{- $internalInstall := and .Release.IsInstall (not .Values.integrations.postgres.enabled) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  {{- if $internalInstall }}
+  # Regular resource, not a hook: created and deleted with the release, so the same
+  # release name can be installed again after an uninstall.
+  name: {{ include "swanlab.server.fullname" . }}-migrate-init
+  labels:
+    {{- include "swanlab.server.migration.labels" . | nindent 4 }}
+  {{- else }}
+  # Revision suffix: a retried upgrade must create a new Job instead of
+  # patching (or replacing) the previous attempt.
+  name: {{ include "swanlab.server.fullname" . }}-migrate-r{{ .Release.Revision }}
+  labels:
+    {{- include "swanlab.server.migration.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    # Never delete the previous attempt: without before-hook-creation a retried
+    # upgrade cannot interrupt a migration that is still running.
+    "helm.sh/hook-delete-policy": hook-succeeded
+  {{- end }}
+spec:
+  # Never automatically replay failed DDL; inspect the retained Job first.
+  backoffLimit: 0
+  # Remove the Job one day after it finishes: enough to inspect a failure,
+  # short enough not to accumulate finished Jobs.
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: {{ default 7200 $migration.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "swanlab.server.migration.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 60
+      {{- with (include "swanlab.server.nodeSelector" . | trim) }}
+      nodeSelector:
+        {{- . | nindent 8 }}
+      {{- end }}
+      {{- with (include "swanlab.server.tolerations" . | trim) }}
+      tolerations:
+        {{- . | nindent 8 }}
+      {{- end }}
+      imagePullSecrets:
+        {{- include "swanlab.imagePullSecrets" . | nindent 8 }}
+      {{- with (include "swanlab.podSecurityContext" (dict "root" . "securityContext" .Values.service.server.securityContext "uid" 1000 "gid" 1000) | trim) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      initContainers:
+        - name: wait-for-postgres
+          image: {{ include "swanlab.helperImage" . }}
+          imagePullPolicy: {{ include "swanlab.helperPullPolicy" . }}
+          env:
+            - name: POSTGRES_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "swanlab.postgres.secretName" . }}
+                  key: primaryUrl
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              tmp="${POSTGRES_URL#*://}"
+              tmp="${tmp%%/*}"
+              tmp="${tmp%%\?*}"
+              host_port="${tmp##*@}"
+              host="${host_port%:*}"
+              port="${host_port##*:}"
+              [ "$host" != "$port" ] || port=5432
+              # Strip IPv6 URL brackets for nc.
+              host="${host#\[}"
+              host="${host%\]}"
+              echo "Checking Postgres ($host:$port)..."
+              until nc -z -w 1 "$host" "$port"; do
+                echo "Waiting for Postgres..."
+                sleep 2
+              done
+          {{- with (include "swanlab.containerSecurityContext" (dict "root" . "securityContext" .Values.service.server.securityContext) | trim) }}
+          {{- . | nindent 10 }}
+          {{- end }}
+      containers:
+        - name: migrate
+          image: {{ include "swanlab.server.image" . | quote }}
+          imagePullPolicy: {{ .Values.service.server.image.pullPolicy }}
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+
+              # Tag this Pod's connections with a unique application_name so
+              # SIGTERM cleanup only terminates backends started by this run.
+              # Connection options (timeouts, etc.) are left untouched so
+              # server-defined migration SQL executes verbatim.
+              MIGRATION_URL=$(node <<'NODE'
+              const url = new URL(process.env.DATABASE_URL)
+              url.searchParams.set('application_name',
+                `swanlab-migration-${process.env.MIGRATION_RUN_ID}`)
+              process.stdout.write(url.toString())
+              NODE
+              )
+
+              # A disconnected client does not reliably stop its running statement.
+              # Terminate only this run's backends and wait until PostgreSQL removes them.
+              terminate_migration_backends() {
+                node <<'NODE'
+              const { PrismaClient } = require('@prisma/client')
+              const url = new URL(process.env.DATABASE_URL)
+              url.searchParams.set('connection_limit', '1')
+              const prisma = new PrismaClient({ datasourceUrl: url.toString() })
+              const appName = `swanlab-migration-${process.env.MIGRATION_RUN_ID}`
+              const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+              async function main() {
+                const rows = await prisma.$queryRaw`
+                  SELECT pg_terminate_backend(pid) AS ok
+                  FROM pg_stat_activity
+                  WHERE application_name = ${appName} AND pid <> pg_backend_pid()
+                `
+                console.error(`Signaled ${rows.length} migration backend(s)`)
+                const deadline = Date.now() + 30000
+                while (Date.now() < deadline) {
+                  const [row] = await prisma.$queryRaw`
+                    SELECT count(*)::int AS n FROM pg_stat_activity
+                    WHERE application_name = ${appName} AND pid <> pg_backend_pid()
+                  `
+                  if (row.n === 0) return
+                  await sleep(250)
+                }
+                throw new Error('Migration backends did not stop within 30s')
+              }
+              main().catch((error) => {
+                console.error('Could not clean up migration backends: ' + error.message)
+                process.exitCode = 1
+              }).finally(() => prisma.$disconnect())
+              NODE
+              }
+
+              RUN_PID=""
+              on_signal() {
+                trap - TERM INT
+                echo "Received termination signal; stopping migration and cleaning up PostgreSQL backends..." >&2
+                if [ -n "$RUN_PID" ]; then
+                  kill -TERM -"$RUN_PID" 2>/dev/null || kill -TERM "$RUN_PID" 2>/dev/null || true
+                fi
+                terminate_migration_backends || echo "Backend cleanup incomplete; inspect PostgreSQL before retrying" >&2
+                if [ -n "$RUN_PID" ]; then
+                  kill -KILL -"$RUN_PID" 2>/dev/null || true
+                  wait "$RUN_PID" 2>/dev/null || true
+                  RUN_PID=""
+                fi
+                exit 143
+              }
+              trap on_signal TERM INT
+
+              run_step() {
+                setsid --wait env DATABASE_URL="$MIGRATION_URL" "$@" &
+                RUN_PID=$!
+                local status=0
+                wait "$RUN_PID" || status=$?
+                RUN_PID=""
+                return "$status"
+              }
+
+              echo "=== pre-check migration lock (72707369) ==="
+              # Non-blocking check before calling `prisma migrate deploy`:
+              # Prisma acquires advisory lock 72707369 with a blocking wait, which can
+              # form a VirtualXID deadlock against another Job running CREATE INDEX
+              # CONCURRENTLY within PostgreSQL's 1s deadlock_timeout.
+              node <<'NODE'
+              const { PrismaClient } = require('@prisma/client')
+              const url = new URL(process.env.DATABASE_URL)
+              url.searchParams.set('connection_limit', '1')
+              const prisma = new PrismaClient({ datasourceUrl: url.toString() })
+              async function main() {
+                const [row] = await prisma.$queryRawUnsafe(
+                  'SELECT pg_try_advisory_lock(72707369::bigint) AS ok'
+                )
+                if (!row || row.ok !== true) {
+                  console.error('Another migration is already running (advisory lock 72707369 is held); aborting without waiting')
+                  process.exitCode = 3
+                  return
+                }
+                await prisma.$queryRawUnsafe(
+                  'SELECT pg_advisory_unlock(72707369::bigint)'
+                )
+              }
+              main().catch((error) => {
+                console.error('Could not check migration lock: ' + error.message)
+                process.exitCode = 1
+              }).finally(() => prisma.$disconnect())
+              NODE
+
+              echo "=== schema migration (prisma migrate deploy) ==="
+              run_step npx --no-install prisma migrate deploy
+              echo "=== migration status (after schema migration) ==="
+              run_step npx --no-install prisma migrate status
+              echo "=== data migration (VERSION=${VERSION}) ==="
+              run_step node migrate.js
+          env:
+            - name: HOME
+              value: /tmp
+            # migrate.js must not fall back to 0.0.0 and reset the version table.
+            - name: VERSION
+              value: {{ .Chart.AppVersion | quote }}
+            - name: MIGRATION_RUN_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "swanlab.postgres.secretName" . }}
+                  key: primaryUrl
+          {{- if .Values.service.server.securityContext.enabled }}
+          volumeMounts:
+            - name: migrate-tmp
+              mountPath: /tmp
+          {{- end }}
+          {{- with (include "swanlab.containerSecurityContext" (dict "root" . "securityContext" .Values.service.server.securityContext) | trim) }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          {{- if $migration.resources }}
+          resources:
+            {{- toYaml $migration.resources | nindent 12 }}
+          {{- end }}
+      {{- if .Values.service.server.securityContext.enabled }}
+      volumes:
+        - name: migrate-tmp
+          emptyDir: {}
+      {{- end }}
+{{- end }}

@@ -20,3 +20,13 @@ Get the application URL by running these commands:
    
    Please refer to the official documentation for configuration details:
    https://docs.swanlab.cn/guide_cloud/self_host/kubernetes-deploy.html
+
+Database Migration Notice:
+- Upgrades run database migrations in a pre-upgrade Job before any application
+  Deployment is updated; the previous version keeps serving until it finishes.
+- Set a Helm timeout longer than service.server.migration.activeDeadlineSeconds
+  (default 7200s), for example --timeout 3h for a database with large tables.
+- If Helm times out, the Job may still be running. Check
+  "kubectl -n {{ .Release.Namespace }} get jobs -l app.kubernetes.io/component={{ include "swanlab.name" . }}-server-migrate"
+  before running the upgrade again.
+- Documentation: https://github.com/SwanHubX/charts/blob/main/docs/database-migration.md
