@@ -62,8 +62,8 @@ vector:
     tag: "0.51.1-debian"
     pullPolicy: "IfNotPresent"
   sinks:
-    # Four disk buffers (one per sink) share each Pod's PVC.
-    # Keep bufferMaxSize below persistence.storageSize / 4 to leave filesystem headroom.
+    # Four disk buffers (one per sink) share the PVC below; 4 x this value must stay
+    # below persistence.storageSize.
     bufferMaxSize: 10737418240 # 10Gi
   customLabels: {}
   customAnnotations: {}
@@ -74,9 +74,9 @@ vector:
   resources: {}
   persistence:
     storageClass: ""
-    # At least 60Gi is recommended for the four disk buffers plus filesystem headroom.
-    # Keep storageSize greater than 4 times bufferMaxSize (convert both to bytes).
-    storageSize: "40Gi"
+    # Holds four 10Gi disk buffers plus filesystem headroom.
+    # Existing releases should keep the size already provisioned.
+    storageSize: "60Gi"
   # Dedicated headless Service for metrics scraping (does not affect business traffic on the main Service)
   #   true  = create a <fullname>-monitor headless Service so Prometheus dns_sd can discover all Pod IPs
   #   false = do not create it (discover Pods yourself via kubernetes_sd_configs or other means)
