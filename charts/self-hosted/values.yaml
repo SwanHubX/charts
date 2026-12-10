@@ -82,6 +82,72 @@ vector:
   #   false = do not create it (discover Pods yourself via kubernetes_sd_configs or other means)
   monitor:
     enable: false
+# Configuration of the optional SwanLab-Console sidecar (admin console).
+# Disabled by default: enabling it adds a Deployment, a Service and an optional
+# Ingress to the release. It never gets Kubernetes API access.
+console:
+  enabled: false
+  fullnameOverride: ""
+  # Console instance name shown in the UI; defaults to the release name.
+  instance: ""
+  image:
+    # Built from SwanHubX/SwanLab-Console with CONSOLE_BUILD_TARGET=self-hosted.
+    # The tag follows the Console reference rule <version>-self-hosted and is
+    # independent of the chart appVersion; replace it with the published tag.
+    repository: repo.swanlab.cn/self-hosted/swanlab-console
+    tag: "0.1.0-self-hosted"
+    pullPolicy: "IfNotPresent"
+  # Gateway URL for Console -> Server/Auth/House API calls. Defaults to the
+  # internal entrypoint of this release's gateway.
+  # If set, it must be an absolute http(s) URL.
+  gatewayUrl: ""
+  # Public URL of the Console, used for session cookie scope and activation
+  # redirects. Required unless the Ingress is enabled with a host, in which case
+  # <scheme>://<ingress.host> is derived. A trailing slash is stripped.
+  publicUrl: ""
+  # Activation / renewal entry point shown when the deployment is not activated.
+  # Defaults to <publicUrl>/activation.
+  activationUrl: ""
+  # Browser session lifetime in seconds (default 8 hours).
+  sessionTtlSeconds: 28800
+  # debug, info, warn or error.
+  logLevel: "info"
+  ingress:
+    enabled: false
+    # Dedicated host. Do not point it at the gateway host: the gateway applies
+    # its identify middleware to its routes, the Console uses its own session.
+    host: ""
+    className: ""
+    # Standard Ingress TLS entries, for example:
+    #   - secretName: console-tls
+    #     hosts: [console.example.com]
+    tls: []
+    annotations: {}
+  # Probe overrides: the whole object replaces the default, so keep the
+  # httpGet block when only adjusting timings.
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readinessProbe:
+    httpGet:
+      path: /readyz
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  customLabels: {}
+  customAnnotations: {}
+  customPodLabels: {}
+  customPodAnnotations: {}
+  customTolerations: []
+  customNodeSelector: {}
+  resources: {}
 # Configuration for test image used in various components
 helper: # Test Image Configuration
   image:

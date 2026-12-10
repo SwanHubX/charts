@@ -121,6 +121,57 @@
       }
     },
 
+    "console": {
+      "type": "object",
+      "description": "Optional SwanLab-Console sidecar; no Kubernetes API access.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "fullnameOverride": { "type": "string" },
+        "instance": { "type": "string" },
+        "image": { "$ref": "#/definitions/image" },
+        "gatewayUrl": {
+          "type": "string",
+          "pattern": "^(https?://\\S+)?$"
+        },
+        "publicUrl": {
+          "type": "string",
+          "pattern": "^(https?://\\S+)?$"
+        },
+        "activationUrl": {
+          "type": "string",
+          "pattern": "^(https?://\\S+)?$"
+        },
+        "sessionTtlSeconds": {
+          "type": "integer",
+          "minimum": 300,
+          "maximum": 604800
+        },
+        "logLevel": {
+          "type": "string",
+          "enum": ["debug", "info", "warn", "error"]
+        },
+        "ingress": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "host": { "type": "string" },
+            "className": { "type": "string" },
+            "tls": { "type": "array" },
+            "annotations": { "type": "object" }
+          }
+        },
+        "livenessProbe": { "$ref": "#/definitions/probe" },
+        "readinessProbe": { "$ref": "#/definitions/probe" },
+        "customLabels": { "type": "object" },
+        "customAnnotations": { "type": "object" },
+        "customPodLabels": { "type": "object" },
+        "customPodAnnotations": { "type": "object" },
+        "customTolerations": { "type": "array" },
+        "customNodeSelector": { "type": "object" },
+        "resources": { "$ref": "#/definitions/resources" }
+      }
+    },
+
     "service": {
       "type": "object",
       "properties": {
@@ -309,6 +360,17 @@
         "enabled": { "type": "boolean", "default": false }
       },
       "required": ["enabled"]
+    },
+    "probe": {
+      "type": "object",
+      "properties": {
+        "httpGet": { "type": "object" },
+        "initialDelaySeconds": { "type": "integer", "minimum": 0 },
+        "periodSeconds": { "type": "integer", "minimum": 1 },
+        "timeoutSeconds": { "type": "integer", "minimum": 1 },
+        "successThreshold": { "type": "integer", "minimum": 1 },
+        "failureThreshold": { "type": "integer", "minimum": 1 }
+      }
     },
     "redisPersistence": {
       "type": "object",
