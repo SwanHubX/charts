@@ -99,11 +99,53 @@ console:
   and its own host.
 - **`/metrics` relationship.** The self-hosted Console's service status page reads the
   `/metrics` endpoint of the SwanLab Services directly (no Prometheus, no headless
-  monitor Service, no Kubernetes API). Values are reference values; multi-replica
-  Services are polled through the Service VIP.
+  monitor Service, no Kubernetes API). Targets come from `console.metrics.targets`,
+  defaulting to this release's Server, House and Auth Services. Values are reference
+  values; multi-replica Services are polled through the Service VIP.
 - **No self-upgrade.** The Console cannot upgrade itself or the release. Upgrades and
   rollbacks are done with `helm upgrade` / `helm rollback` on this chart. The Console
   pod restarts on upgrade and existing sessions are invalidated.
+
+### Service-level metrics targets
+
+The status page reads `/metrics` from the endpoints injected as
+`CONSOLE_METRICS_TARGETS`. By default it points at this release's Server, House and
+Auth Services (same namespace):
+
+```yaml
+console:
+  metrics:
+    enabled: true            # false: do not inject CONSOLE_METRICS_TARGETS
+    targets: []              # empty: derive all three endpoints from chart fullnames
+```
+
+With the defaults, the rendered value is:
+
+```json
+[
+  {"name": "Server", "url": "http://<fullname>-server:3000/metrics"},
+  {"name": "House", "url": "http://<fullname>-house:3000/metrics"},
+  {"name": "Auth", "url": "http://<fullname>-auth:3000/metrics"}
+]
+```
+
+Each target is `{ name, url }`; `name` is unique and `url` must be an absolute
+`http(s)` URL. Use `console.metrics.targets` to point at external Services, custom
+ports or a subset of services:
+
+```yaml
+console:
+  metrics:
+    targets:
+      - name: Server
+        url: http://swanlab-server.monitoring.svc:3000/metrics
+```
+
+Set `console.metrics.enabled: false` to leave the variable unset; the status page then
+shows "metrics endpoints not configured". It is a display-only setting: probes do not
+depend on it, and an invalid value surfaces as a configuration error on the status page
+rather than blocking readiness. Multi-replica Services are polled through the Service
+VIP, so values are reference values, not exact aggregates.
 
 ### Probes and security
 

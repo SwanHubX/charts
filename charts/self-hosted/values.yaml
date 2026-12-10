@@ -112,6 +112,14 @@ console:
   sessionTtlSeconds: 28800
   # debug, info, warn or error.
   logLevel: "info"
+  # Service-level metrics targets for the Console status page.
+  # enabled: inject CONSOLE_METRICS_TARGETS. Set false to leave it unset; the
+  #   status page then shows "not configured" and /readyz stays ready.
+  # targets: explicit [{name, url}] array overrides the defaults. Empty means
+  #   this release's Server, House and Auth /metrics endpoints.
+  metrics:
+    enabled: true
+    targets: []
   ingress:
     enabled: false
     # Dedicated host. Do not point it at the gateway host: the gateway applies

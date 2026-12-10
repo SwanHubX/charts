@@ -150,6 +150,28 @@
           "type": "string",
           "enum": ["debug", "info", "warn", "error"]
         },
+        "metrics": {
+          "type": "object",
+          "description": "Service-level metrics targets injected as CONSOLE_METRICS_TARGETS.",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "targets": {
+              "type": "array",
+              "description": "Empty renders this release's Server, House and Auth /metrics endpoints.",
+              "items": {
+                "type": "object",
+                "required": ["name", "url"],
+                "properties": {
+                  "name": { "type": "string", "minLength": 1 },
+                  "url": {
+                    "type": "string",
+                    "pattern": "^https?://\\S+$"
+                  }
+                }
+              }
+            }
+          }
+        },
         "ingress": {
           "type": "object",
           "properties": {
