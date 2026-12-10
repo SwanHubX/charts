@@ -129,6 +129,23 @@ URL, and no sane default exists.
 {{- end -}}
 
 {{/*
+SwanLab-Console metrics targets (JSON array for CONSOLE_METRICS_TARGETS).
+Explicit console.metrics.targets overrides the defaults; otherwise point at this
+release's Server, House and Auth Services on their application port.
+*/}}
+{{- define "swanlab.console.metricsTargets" -}}
+{{- $targets := .Values.console.metrics.targets -}}
+{{- if not $targets -}}
+{{- $targets = list
+  (dict "name" "Server" "url" (printf "http://%s:%s/metrics" (include "swanlab.server.fullname" .) (include "swanlab.server.port" .)))
+  (dict "name" "House" "url" (printf "http://%s:%s/metrics" (include "swanlab.house.fullname" .) (include "swanlab.house.port" .)))
+  (dict "name" "Auth" "url" (printf "http://%s:%s/metrics" (include "swanlab.auth.fullname" .) (include "swanlab.auth.port" .)))
+-}}
+{{- end -}}
+{{- toJson $targets -}}
+{{- end -}}
+
+{{/*
 SwanLab-Console activation URL
 */}}
 {{- define "swanlab.console.activationUrl" -}}
