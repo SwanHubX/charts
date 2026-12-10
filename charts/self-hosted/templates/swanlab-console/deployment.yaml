@@ -73,10 +73,6 @@ spec:
               value: {{ .Values.console.sessionTtlSeconds | quote }}
             - name: CONSOLE_LOG_LEVEL
               value: {{ .Values.console.logLevel | quote }}
-            {{- if .Values.console.metrics.enabled }}
-            - name: CONSOLE_METRICS_TARGETS
-              value: {{ include "swanlab.console.metricsTargets" . | quote }}
-            {{- end }}
           {{- with .Values.console.livenessProbe }}
           livenessProbe:
             {{- toYaml . | nindent 12 }}
